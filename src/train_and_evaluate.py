@@ -1,4 +1,5 @@
 import os
+import sys
 import gc
 import argparse
 from datetime import datetime
@@ -18,9 +19,12 @@ from sklearn.model_selection import train_test_split
 # ==============================================================================
 # 1. HARDWARE & ENVIRONMENT SETUP
 # ==============================================================================
+# macOS TensorFlow GPU is Metal and is unstable here, so Mac teammates stay on CPU.
+# Linux (including the SuperPOD H800) keeps the GPU visible to TensorFlow.
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
-tf.config.set_visible_devices([], 'GPU') # CPU stability mode
+if sys.platform == "darwin":
+    tf.config.set_visible_devices([], "GPU")
 
 # ==============================================================================
 # 2. CONFIGURATION CLASS

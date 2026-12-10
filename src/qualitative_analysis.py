@@ -1,4 +1,5 @@
 import os
+import sys
 import argparse
 import numpy as np
 import pandas as pd
@@ -7,10 +8,12 @@ from tensorflow.keras.preprocessing.text import Tokenizer
 from tensorflow.keras.preprocessing.sequence import pad_sequences
 from sklearn.model_selection import train_test_split
 
-# Force CPU mode for Mac stability
+# macOS TensorFlow GPU is Metal and is unstable here, so Mac teammates stay on CPU.
+# Linux (including the SuperPOD H800) keeps the GPU visible to TensorFlow.
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
-tf.config.set_visible_devices([], 'GPU')
+if sys.platform == "darwin":
+    tf.config.set_visible_devices([], "GPU")
 
 # ==============================================================================
 # QUALITATIVE ERROR ANALYZER CLASS (OOP)
