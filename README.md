@@ -9,12 +9,16 @@ This setup is fully optimized for **NVIDIA H800 (80GB) GPUs** on the HKUST Super
 ## SuperPOD setup
 
 ```bash
+module load Anaconda3 slurm
+source "$(conda info --base)/etc/profile.d/conda.sh"
+
 git clone https://github.com/celiatong/humor-detection.git
 cd humor-detection
 
 conda env create -f environment.yml
 
 conda activate humor
+python -m pip install -r requirements.txt
 mkdir -p logs results
 ```
 
@@ -44,16 +48,50 @@ sbatch train_sbatch.sh        # Original DeBERTa training
 bash train_sbatch.sh --help  # Report modes and required arguments
 ```
 
-- `compare` ranks the three-seed results, saves the winner, and stops.
-- `ablation` reads the saved winner and rebuilds its ablation table.
-- `compare-and-ablate` runs both stages. Prefix `compare` or
-  `compare-and-ablate` with `baseline-then-` to train first.
+## Transformer comparison
 
-Report modes use Python 3.12+ and saved predictions. Supply the original
-`test.csv`, the prediction archives, and optionally `--matched-results results`
-for the local three-seed runs. Set `REPORT_PYTHON` if `python3` is older.
+Compare DeBERTa-v3-small, DeBERTa-v3-base, RoBERTa-base and RoBERTa-large,
+each with Q-only and Q+Product: eight configurations, seed 42.
 
-For PyTorch training options, run `python src/train_transformer_pytorch.py --help`.
+Prepare the data and model downloads, then submit training:
+
+```bash
+conda activate humor
+python src/train_transformer_comparison.py --prepare-only
+sbatch train_sbatch.sh compare --train
+```
+
+After the job completes, generate the table:
+
+```bash
+bash train_sbatch.sh compare
+```
+
+Output: `results/transformer_comparison/comparison.md`.
+
+## RoBERTa-large ablation
+
+Run Control, +INC, +SUB and +INC+SUB with RoBERTa-large Q+Product, seed 42.
+After the comparison has completed, prepare auxiliary data and submit training:
+
+```bash
+python src/evaluate_transformer_ablation.py --prepare-only
+sbatch train_sbatch.sh ablation --train
+```
+
+The job trains INC/SUB when needed and generates the four-run table.
+To display the completed table again:
+
+```bash
+bash train_sbatch.sh ablation
+```
+
+Outputs: `results/roberta_large_ablation_seed42/ablation.md` and
+`results/roberta_large_ablation_seed42/ablation_results.csv`.
+
+Training uses the resources and `logs/job_<JOB_ID>.out` / `.err` paths in
+`train_sbatch.sh`. Activate `humor` before submitting. Run
+`bash train_sbatch.sh --help` for other options.
 
 ## Monitor a job
 

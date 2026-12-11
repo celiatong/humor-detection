@@ -16,13 +16,21 @@ usage() {
     cat <<'EOF'
 Usage:
   train_sbatch.sh [baseline]
+  train_sbatch.sh compare --train [training options]
+  train_sbatch.sh compare [--runs-root DIR] [--report-out FILE]
+  train_sbatch.sh ablation --train [training options]
+  train_sbatch.sh ablation [--output DIR]
   train_sbatch.sh compare --final-test DIR --test-csv FILE --selection-out FILE [--matched-results DIR]
   train_sbatch.sh ablation --selection FILE --cross-dataset DIR --test-csv FILE
   train_sbatch.sh compare-and-ablate --final-test DIR --test-csv FILE --selection-out FILE --cross-dataset DIR [--matched-results DIR]
   train_sbatch.sh baseline-then-compare [compare options]
   train_sbatch.sh baseline-then-compare-and-ablate [compare-and-ablate options]
 
-The comparison and ablation modes evaluate existing predictions with Python 3.12.
+compare --train runs the prepared eight-configuration Transformer comparison.
+ablation --train trains INC/SUB and the four RoBERTa-large seed-42 configurations.
+Without --train, compare and ablation report existing results (Python 3.10+).
+The --final-test and explicit archive arguments replay historical results.
+Historical combined modes require Python 3.12.
 Set REPORT_PYTHON to select the Python executable for these modes.
 EOF
 }
@@ -37,10 +45,20 @@ run_report() (
         mode=$1
         shift
         cd "${SLURM_SUBMIT_DIR:-$(pwd)}"
-        report_python=${REPORT_PYTHON:-python3}
-        "$report_python" -c 'import sys; sys.exit("Report evaluation requires Python 3.12 or later.") if sys.version_info < (3, 12) else None'
+        report_python=${REPORT_PYTHON:-python}
+        if [[ "$mode" == compare || "$mode" == ablation ]]; then
+            "$report_python" -c 'import sys; sys.exit("Report requires Python 3.10 or later.") if sys.version_info < (3, 10) else None'
+        else
+            "$report_python" -c 'import sys; sys.exit("Report evaluation requires Python 3.12 or later.") if sys.version_info < (3, 12) else None'
+        fi
         case "$mode" in
-            compare) exec "$report_python" src/evaluate_transformer_results.py "$@" ;;
+            compare)
+                if [[ "${1:-}" == --train ]]; then
+                    shift
+                    exec "$report_python" src/train_transformer_comparison.py --train-only --device cuda "$@"
+                fi
+                exec "$report_python" src/evaluate_transformer_results.py "$@"
+                ;;
             ablation) exec "$report_python" src/evaluate_transformer_ablation.py "$@" ;;
         esac
 

@@ -1,4 +1,4 @@
-"""Compare Transformer inputs across three seeds and select an ablation candidate."""
+"""Report the new independent comparison, or replay historical three-seed results."""
 
 import argparse
 import csv
@@ -20,6 +20,9 @@ BACKBONES = (
 INPUTS = (("qonly", "Question only"), ("qproduct", "Question + Product"))
 TEST_ROWS = 3585
 SELECTION_RULE = "highest mean test accuracy, then highest mean test macro-F1"
+CURRENT_BACKBONES = ("deberta-v3-small", "deberta-v3-base", "roberta-base", "roberta-large")
+CURRENT_INPUTS = ("qonly", "qproduct")
+PROJECT = Path(__file__).resolve().parents[1]
 LOCAL_BACKBONES = {
     "deberta_v3_small": ("deberta", "deberta-v3-small", "DeBERTa-v3-Small"),
     "roberta_large": ("roberta", "roberta-large", "RoBERTa-large"),
@@ -46,10 +49,82 @@ def read_json(path):
 
 
 def check_hash(path, expected):
+    digest = hashlib.sha256()
     with path.open("rb") as stream:
-        actual = hashlib.file_digest(stream, "sha256").hexdigest()
-    if actual != expected:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    if digest.hexdigest() != expected:
         raise ValueError(f"{path}: SHA-256 does not match the evaluation record")
+
+
+def verify_comparison_run(folder, manifest, model, input_type, data_dir):
+    """Validate actual trainer outputs; do not rely on a historical archive layout."""
+    config = read_json(folder / "run.json")
+    history = read_json(folder / "history.json")
+    saved = read_json(folder / "test_metrics.json")
+    expected = {"model": model, "input": input_type, "seed": 42, "ablation": None,
+                "validation_only": False, "epochs": manifest["epochs"], "batch_size": manifest["batch_size"],
+                "device": manifest["device"], "torch": manifest["torch"], "transformers": manifest["transformers"],
+                "max_length": 128, "lr": 2e-5, "precision": "fp32", "fixed_padding": True,
+                "gradient_accumulation_steps": 1, "gradient_checkpointing_enabled": False,
+                "bf16": False, "weight_decay": 0.01, "warmup_ratio": 0.1}
+    for field, value in expected.items():
+        if config.get(field) != value:
+            raise ValueError(f"{folder}: unexpected {field}; expected {value!r}")
+    for split, digest in manifest["data"]["csv_sha256"].items():
+        check_hash(data_dir / f"{split}.csv", digest)
+        if config["splits"][split] != {"rows": manifest["data"]["rows"][split], "sha256": digest}:
+            raise ValueError(f"{folder}: different {split} data or row count")
+    if [row["epoch"] for row in history] != list(range(1, manifest["epochs"] + 1)):
+        raise ValueError(f"{folder}: incomplete validation history")
+    for row in history:
+        score = row["validation"]["macro_f1"]
+        if not math.isfinite(score) or not 0 <= score <= 1:
+            raise ValueError(f"{folder}: invalid validation macro-F1")
+    best = max(history, key=lambda row: row["validation"]["macro_f1"])
+    if saved["best_epoch"] != best["epoch"] or not math.isclose(
+        saved["validation_macro_f1"], best["validation"]["macro_f1"], rel_tol=0, abs_tol=1e-12
+    ):
+        raise ValueError(f"{folder}: selected epoch does not match validation macro-F1")
+    with (data_dir / "test.csv").open(encoding="utf-8-sig", newline="") as stream:
+        labels = [int(row["label"]) for row in csv.DictReader(stream)]
+    if saved["test_rows"] != len(labels) or set(labels) != {0, 1}:
+        raise ValueError(f"{folder}: incorrect test row count or labels")
+    score = score_predictions(folder / "predictions.csv", labels, folder / "test_metrics.json", saved)
+    return {"model": model, "input": input_type, "seed": 42, "best_epoch": saved["best_epoch"],
+            "validation_macro_f1": saved["validation_macro_f1"], **score}
+
+
+def make_current_comparison(root, data_dir=None):
+    if not (root / "comparison.json").is_file():
+        raise ValueError("No independent comparison outputs found. Run src/train_transformer_comparison.py first.")
+    manifest = read_json(root / "comparison.json")
+    if (manifest.get("format") != "independent_transformer_comparison_v1" or manifest.get("seed") != 42
+        or manifest.get("models") != list(CURRENT_BACKBONES) or manifest.get("inputs") != list(CURRENT_INPUTS)):
+        raise ValueError("Expected the seed-42 comparison manifest produced by train_transformer_comparison.py")
+    data_dir = data_dir or (root / manifest["data_dir"]).resolve()
+    lines = ["### Independent Transformer comparison (seed 42)", "",
+             "| Backbone | Input | Best epoch | Validation macro-F1 | Test accuracy | Test macro-F1 |",
+             "|---|---|---:|---:|---:|---:|"]
+    rows = []
+    for model in CURRENT_BACKBONES:
+        for mode in CURRENT_INPUTS:
+            folder = root / f"{model}_{mode}_seed42"
+            row = verify_comparison_run(folder, manifest, model, mode, data_dir)
+            rows.append(row)
+            label = "Question only" if mode == "qonly" else "Question + Product"
+            lines.append(f"| {model} | {label} | {row['best_epoch']} | {row['validation_macro_f1']:.4f} | "
+                         f"{row['accuracy']:.2%} | {row['macro_f1']:.4f} |")
+    highest = max(row["validation_macro_f1"] for row in rows)
+    winners = [f"{r['model']} ({r['input']})" for r in rows if r["validation_macro_f1"] == highest]
+    sizes = manifest["data"]["rows"]
+    lines.extend(["", "Highest validation macro-F1: " + ", ".join(winners) + ".",
+                  f"Shared split: train {sizes['train']:,}, validation {sizes['validation']:,}, test {sizes['test']:,}.",
+                  "Split policy: " + manifest["data"]["split_policy"] + ".",
+                  "Single seed; no three-seed mean or standard deviation is claimed.",
+                  "The original TensorFlow DeBERTa-Small optimization experiments are separate and are not ranked in this table.",
+                  "This table does not launch an ablation or select a checkpoint using test scores."])
+    return "\n".join(lines)
 
 
 def read_labels(path):
@@ -201,12 +276,36 @@ def select_winner(candidates):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--final-test", type=Path, required=True, help="Archived final_test_v1 directory")
-    parser.add_argument("--test-csv", type=Path, required=True, help="Original unbiased test.csv")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--runs-root", type=Path, help="New eight-run output directory; default: results/transformer_comparison")
+    source.add_argument("--final-test", type=Path, help="Replay the historical final_test_v1 archive")
+    parser.add_argument("--data-dir", type=Path, help="Override the new comparison's prepared data directory")
+    parser.add_argument("--report-out", type=Path, help="New Markdown table; default: RUNS_ROOT/comparison.md")
+    parser.add_argument("--test-csv", type=Path, help="Original unbiased test.csv for historical archive replay")
     parser.add_argument("--matched-results", type=Path, help="Results directory with the six matched local runs")
-    parser.add_argument("--selection-out", type=Path, required=True, help="New JSON file for the ablation step")
+    parser.add_argument("--selection-out", type=Path, help="Historical archive mode only: new JSON for its ablation report")
     args = parser.parse_args()
     try:
+        if args.final_test is None:
+            if args.test_csv or args.matched_results or args.selection_out:
+                parser.error("--test-csv, --matched-results and --selection-out require historical --final-test mode")
+            root = args.runs_root or PROJECT / "results/transformer_comparison"
+            report = make_current_comparison(root, args.data_dir)
+            output = args.report_out or root / "comparison.md"
+            text = report + "\n"
+            if output.exists():
+                if output.read_text(encoding="utf-8") != text:
+                    raise ValueError("Existing report differs; use a new --report-out")
+            else:
+                output.parent.mkdir(parents=True, exist_ok=True)
+                output.write_text(text, encoding="utf-8")
+            print(report)
+            print("\nSaved:", output)
+            return
+        if not args.test_csv or not args.selection_out:
+            parser.error("Historical --final-test mode requires --test-csv and --selection-out")
+        if args.data_dir or args.report_out:
+            parser.error("--data-dir and --report-out apply to the new --runs-root mode only")
         report, selection = make_comparison(args.final_test, args.test_csv, args.matched_results)
         with args.selection_out.open("x", encoding="utf-8") as stream:
             json.dump(selection, stream, indent=2)
