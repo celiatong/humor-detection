@@ -8,32 +8,42 @@
 #SBATCH --cpus-per-task=8
 #SBATCH --gpus=1
 #SBATCH --mem=32G
-#SBATCH --time=04:00:00
+#SBATCH --time=24:00:00
 #SBATCH --output=logs/job_%j.out
 #SBATCH --error=logs/job_%j.err
 
 usage() {
     cat <<'EOF'
 Usage:
-  train_sbatch.sh [baseline]
+  train_sbatch.sh [baseline] [--epochs 100|1000] [baseline options]
+  train_sbatch.sh deberta-run1 [options]
+  train_sbatch.sh deberta-run2 [options]
+  train_sbatch.sh deberta-run3 [options]
   train_sbatch.sh compare --train [training options]
-  train_sbatch.sh compare [--runs-root DIR] [--report-out FILE]
+  train_sbatch.sh compare [--runs-root DIR] [--report-out FILE] [--force]
   train_sbatch.sh ablation --train [training options]
-  train_sbatch.sh ablation [--output DIR]
+  train_sbatch.sh ablation [--output DIR] [--force]
   train_sbatch.sh compare --final-test DIR --test-csv FILE --selection-out FILE [--matched-results DIR]
   train_sbatch.sh ablation --selection FILE --cross-dataset DIR --test-csv FILE
   train_sbatch.sh compare-and-ablate --final-test DIR --test-csv FILE --selection-out FILE --cross-dataset DIR [--matched-results DIR]
   train_sbatch.sh baseline-then-compare [compare options]
   train_sbatch.sh baseline-then-compare-and-ablate [compare-and-ablate options]
 
-compare --train runs the prepared eight-configuration Transformer comparison.
-ablation --train trains INC/SUB and the four RoBERTa-large seed-42 configurations.
+baseline            Replicates the Ziser et al. CNN / LSTM dual-encoders
+                    (src/train_and_evaluate.py). Pass --epochs 100 or 1000.
+deberta-run1        DeBERTa-v3-Small cross-encoder, BCE, batch 32, AdamW 1e-5.
+deberta-run2        Same encoder + focal loss, batch 128 float16, warmup+cosine.
+deberta-run3        Run 2 plus the frozen INC/SUB fusion MLP head.
+compare --train     Runs the prepared eight-configuration Transformer comparison.
+ablation --train    Trains INC/SUB and the four RoBERTa-large seed-42 configurations.
 Without --train, compare and ablation report existing results (Python 3.10+).
 The --final-test and explicit archive arguments replay historical results.
 Historical combined modes require Python 3.12.
 Set REPORT_PYTHON to select the Python executable for these modes.
+Set SBATCH_TIME to override the default wall-clock limit (default 04:00:00).
 EOF
 }
+
 
 mode=${1:-baseline}
 if (( $# > 0 )); then
@@ -104,12 +114,7 @@ case "$mode" in
             exit 2
         fi
         ;;
-    baseline)
-        if (( $# )); then
-            usage >&2
-            exit 2
-        fi
-        ;;
+    baseline|deberta-run1|deberta-run2|deberta-run3) ;;
     *) usage >&2; exit 2 ;;
 esac
 
@@ -162,22 +167,58 @@ export PYTHONPATH="${PYTHONPATH}:./src"
 # ==============================================================================
 
 # Verify TensorFlow GPU Detection state
-echo "[INFO] Running GPU Detection Pre-Flight Check..."
+# ---------------------------------------------------------------------------
+# GPU pre-flight
+# ---------------------------------------------------------------------------
+# The old check only printed list_physical_devices(), which reports a GPU even
+# when the script later hides it (that is exactly how job 881431 ran on CPU).
+# check_gpu.py actually executes a matmul and verifies where it ran, and exits
+# non-zero when no H800 is usable, so a CPU fallback fails in seconds.
+echo "[INFO] Running GPU pre-flight check (H800)..."
 echo "[INFO] Active Python: $(which python)"
-python -c "import tensorflow as tf; print('[INFO] GPUs Detected by TensorFlow:', tf.config.list_physical_devices('GPU'))"
+nvidia-smi --query-gpu=index,name,memory.total,driver_version --format=csv,noheader || true
+python src/check_gpu.py --require-gpu || {
+    echo "[ERROR] No usable GPU. Refusing to run on CPU." >&2
+    echo "[ERROR] Check that the job got --gpus=1 and that CUDA libs resolve." >&2
+    exit 1
+}
 
 # Prepare Directories
 mkdir -p data saved_models results logs
 
-# Run Training Pipeline
-python src/train_transformer.py \
-  --data_dir ./data \
-  --output_dir ./saved_models \
-  --results_dir ./results \
-  --batch_size 128 \
-  --lr 2e-5 \
-  --epochs 10 \
-  --max_seq_length 128 || exit $?
+# Dispatch the requested recipe. The previous script always ran
+# train_transformer.py (DeBERTa Run 1) even in `baseline` mode, so the
+# classical baseline job actually produced Transformer numbers.
+case "$mode" in
+    baseline)
+        # Section 3.1: CNN / LSTM dual-encoders, static LR, batch 32, 100 or 1000 epochs.
+        python src/train_and_evaluate.py "$@" || exit $?
+        ;;
+    deberta-run1)
+        # Text-only cross-encoder. Train both splits named in the report.
+        for split in unbiased biased; do
+            python src/train_transformer.py --data_dir ./data --output_dir ./saved_models \
+                --results_dir ./results --batch_size 32 --lr 1e-5 --epochs 10 --patience 3 \
+                --max_seq_length 128 --dataset "$split" "$@" || exit $?
+        done
+        ;;
+    deberta-run2)
+        # Text-only, focal gamma=2, batch 128 float16, warmup + cosine to 0.
+        for split in unbiased biased; do
+            python src/train_transformer_enhanced.py --data_dir ./data --output_dir ./saved_models \
+                --results_dir ./results --batch_size 128 --lr 1e-5 --epochs 10 --patience 3 \
+                --gamma 2.0 --max_seq_length 128 --dataset "$split" "$@" || exit $?
+        done
+        ;;
+    deberta-run3)
+        # Run 2 plus the frozen INC/SUB fusion MLP head.
+        for split in unbiased biased; do
+            python src/train_transformer_fused.py --data_dir ./data --output_dir ./saved_models \
+                --results_dir ./results --batch_size 128 --lr 1e-5 --epochs 10 --patience 3 \
+                --gamma 2.0 --max_seq_length 128 --dataset "$split" "$@" || exit $?
+        done
+        ;;
+esac
 
 if [[ "$mode" == baseline-then-* ]]; then
     run_report "${mode#baseline-then-}" "$@" || exit $?

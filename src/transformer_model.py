@@ -3,10 +3,10 @@ import numpy as np
 import tensorflow as tf
 import keras_hub
 
-# Force CPU mode for execution stability on Apple Silicon M-series Macs & standard environments
+# Shared by the training scripts. Do not hide GPUs here: callers configure CUDA,
+# and hiding devices in this import forces every pipeline onto CPU.
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
-tf.config.set_visible_devices([], 'GPU')
 
 # ==============================================================================
 # 1. DEBERTA-V3 TEXT PIPELINE PREPROCESSOR
@@ -51,7 +51,15 @@ class DebertaPreprocessor:
         if inc_signals is not None:
             model_inputs["inc_signal"] = np.array(inc_signals, dtype=np.float32).reshape(-1, 1)
         if sub_signals is not None:
-            model_inputs["sub_signal"] = np.array(sub_signals, dtype=np.float32).reshape(-1, 1)
+            sub_array = np.array(sub_signals, dtype=np.float32)
+            if sub_array.ndim == 1:
+                sub_array = sub_array.reshape(-1, 1)
+            if sub_array.shape[-1] != 64:
+                raise ValueError(
+                    "Subjectivity must be the 64-d LSTM representation from Section 3.2.1, "
+                    f"got shape {sub_array.shape}"
+                )
+            model_inputs["sub_signal"] = sub_array
             
         return model_inputs
 
@@ -69,12 +77,14 @@ class DebertaHumorModelFactory:
     def build_classifier(self, use_title=True, use_inc=False, use_sub=False, dropout_rate=0.3):
         """
         Attaches a binary classification head to the native DeBERTa-v3 backbone.
-        Dynamically configures inputs based on the 5 methodology variants:
-        1. Q (use_title=False, use_inc=False, use_sub=False)
-        2. Q+T (use_title=True, use_inc=False, use_sub=False)
-        3. INC_Q+T (use_title=True, use_inc=True, use_sub=False)
-        4. SUB_Q+T (use_title=True, use_inc=False, use_sub=True)
-        5. INC_SUB_Q+T (use_title=True, use_inc=True, use_sub=True)
+
+        ``use_inc`` / ``use_sub`` add the auxiliary inputs (omitted ones are
+        zero-masked so every variant keeps the same fusion width).
+        ``use_title`` does NOT change the graph: the question/title pairing is
+        decided earlier by ``DebertaPreprocessor.tokenize_pairs``, which builds
+        ``[CLS] Q [SEP] T [SEP]`` when titles are passed. It is kept only for
+        call-site compatibility and the knob is a no-op, so a Q-only model must
+        be produced by not passing titles to the tokenizer.
         """
         # --- 1. Define Base Text Inputs ---
         input_ids = tf.keras.Input(
@@ -116,32 +126,33 @@ class DebertaHumorModelFactory:
             name="cls_token_extraction"
         )(sequence_output)
         
-        features_to_concatenate = [cls_token_representation]
-        
-        # --- 4. Define and Integrate Auxiliary Inputs (INC & SUB) ---
-        if use_inc:
-            inc_input = tf.keras.Input(shape=(1,), dtype=tf.float32, name="inc_signal")
-            inputs["inc_signal"] = inc_input
-            features_to_concatenate.append(inc_input)
-            
-        if use_sub:
-            sub_input = tf.keras.Input(shape=(1,), dtype=tf.float32, name="sub_signal")
-            inputs["sub_signal"] = sub_input
-            features_to_concatenate.append(sub_input)
-            
-        # Concatenate features if auxiliary signals are active
-        if len(features_to_concatenate) > 1:
-            combined_features = tf.keras.layers.Concatenate(name="feature_fusion")(features_to_concatenate)
+        # Runs 1 and 2 are text-only: dropout on [CLS], then one sigmoid logit.
+        # The fusion MLP is only built when INC or SUB is actually supplied
+        # (Run 3). Zero-padding the missing feature would still change the head.
+        if not use_inc and not use_sub:
+            hidden = tf.keras.layers.Dropout(dropout_rate, name="classifier_dropout")(
+                cls_token_representation
+            )
         else:
-            combined_features = cls_token_representation
-  
-        # --- 5. Classification Head ---
-        x = tf.keras.layers.Dropout(dropout_rate, name="classifier_dropout")(combined_features)
+            fused = [cls_token_representation]
+            if use_inc:
+                inc_input = tf.keras.Input(shape=(1,), dtype=tf.float32, name="inc_signal")
+                inputs["inc_signal"] = inc_input
+                fused.append(inc_input)
+            if use_sub:
+                sub_input = tf.keras.Input(shape=(64,), dtype=tf.float32, name="sub_signal")
+                inputs["sub_signal"] = sub_input
+                fused.append(sub_input)
+            combined = tf.keras.layers.Concatenate(name="feature_fusion")(fused)
+            # y = sigmoid(W2 · ReLU(W1 · h_fused + b1) + b2)
+            hidden = tf.keras.layers.Dense(256, activation="relu", name="fusion_mlp_hidden")(combined)
+            hidden = tf.keras.layers.Dropout(dropout_rate, name="classifier_dropout")(hidden)
         output_probability = tf.keras.layers.Dense(
-            1, 
-            activation="sigmoid", 
-            name="classification_output"
-        )(x)
+            1,
+            activation="sigmoid",
+            dtype="float32",
+            name="classification_output",
+        )(hidden)
   
         # Assemble Functional Keras Model
         model = tf.keras.models.Model(
@@ -169,9 +180,10 @@ if __name__ == "__main__":
         "Stainless Steel Chef Knife"
     ]
     
-    # Dummy pre-computed auxiliary outputs (batch_size=2)
+    # Dummy pre-computed auxiliary outputs (batch_size=2).
+    # INC is a scalar pair score; SUB is the 64-d standalone LSTM vector.
     dummy_inc_signals = [0.89, 0.12]
-    dummy_sub_signals = [0.75, 0.05]
+    dummy_sub_signals = np.zeros((2, 64), dtype=np.float32)
     
     max_len = 64
     preprocessor = DebertaPreprocessor(max_seq_length=max_len)

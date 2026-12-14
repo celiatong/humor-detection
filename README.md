@@ -1,102 +1,87 @@
-# HKUST Superpod Deep Learning: Humor Detection 🚀
+# Humor detection (PQA)
 
-This repository contains the fine-tuning pipeline for humor detection in Product Question Answering (PQA) datasets using **DeBERTa-v3** natively in Keras 3 / TensorFlow.
+HKUST SuperPOD, NVIDIA H800. Run from the repo root after `conda activate humor`.
 
-This setup is fully optimized for **NVIDIA H800 (80GB) GPUs** on the HKUST Superpod, implementing dynamic memory allocation, Tensor-Core-powered **Mixed Precision (float16)**, **Cosine Decay learning rate schedules**, and **Binary Focal Crossentropy Loss**.
-
----
-
-## SuperPOD setup
+## 1. Setup (login node, once)
 
 ```bash
 module load Anaconda3 slurm
 source "$(conda info --base)/etc/profile.d/conda.sh"
-
-git clone https://github.com/celiatong/humor-detection.git
-cd humor-detection
-
 conda env create -f environment.yml
-
 conda activate humor
 python -m pip install -r requirements.txt
 mkdir -p logs results
 ```
 
-## Download the data
-
-Download them before `sbatch` (needs network access):
+## 2. Download data (login node, needs network)
 
 ```bash
 python src/download_data.py
 ```
 
-This writes, relative to the repo root:
+## 3. Reproduce every experiment
 
-| Local file | Source |
-|---|---|
-| `data/Humorous.csv` | AWS S3 `Humorous.csv` |
-| `data/Non-humorous-unbiased.csv` | AWS S3 `Non-humorous-unbiased.csv` |
-| `data/Non-humorous-biased.csv` | AWS S3 `Non-humours-biased.csv` (published key is misspelled; saved locally with the name the training scripts expect) |
-| `data/README.txt` | AWS S3 `README.txt` |
-
-Files that already exist are skipped. Pass `--force` to re-download, or `--dest DIR` to choose another folder.
-
-## Run a job
+Login node, needs network for the comparison checkpoints and the ablation data:
 
 ```bash
-sbatch train_sbatch.sh        # Original DeBERTa training
-bash train_sbatch.sh --help  # Report modes and required arguments
+NEEDS_NETWORK=1 ./rerun_all.sh
 ```
 
-## Transformer comparison
+That submits, in order, each with one H800:
 
-Compare DeBERTa-v3-small, DeBERTa-v3-base, RoBERTa-base and RoBERTa-large,
-each with Q-only and Q+Product: eight configurations, seed 42.
+| stage | what | output |
+|---|---|---|
+| baseline | CNN / LSTM, 100 and 1000 epochs | `results/rerun/baseline_100ep`, `baseline_1000ep` |
+| deberta | DeBERTa-v3-Small Run 1, 2, 3 | `results/rerun/deberta` |
+| comparison | 4 backbones × Q / Q+Product × seeds 42 43 44 | `results/rerun/comparison/comparison.md` |
+| ablation | RoBERTa-large Control / +INC / +SUB / +INC+SUB | `results/rerun/ablation/ablation.md` |
+| reports | merge the two baseline epoch budgets | `results/rerun/baseline_tables` |
 
-Prepare the data and model downloads, then submit training:
+`reports` is submitted with `--dependency=afterok` on the last training job, so it runs only after training finishes.
+
+Watch it:
 
 ```bash
-conda activate humor
-python src/train_transformer_comparison.py --prepare-only
+squeue -u "$USER"
+tail -f logs/rerun_<JOBID>_rerun_baseline_100.out
+```
+
+## 4. Run one stage
+
+```bash
+./rerun_all.sh --stages baseline
+./rerun_all.sh --stages deberta
+NEEDS_NETWORK=1 ./rerun_all.sh --stages comparison
+NEEDS_NETWORK=1 ./rerun_all.sh --stages ablation
+./rerun_all.sh --local --stages reports
+```
+
+`ablation` needs `results/rerun/comparison/comparison.json` from a finished comparison stage.
+
+## 5. Single jobs
+
+```bash
+sbatch train_sbatch.sh baseline --epochs 100
+sbatch train_sbatch.sh baseline --epochs 1000
+sbatch train_sbatch.sh deberta-run1
+sbatch train_sbatch.sh deberta-run2
+sbatch train_sbatch.sh deberta-run3
+```
+
+Comparison and ablation (prepare on the login node, train on a GPU node):
+
+```bash
+python src/train_transformer_comparison.py --prepare-only \
+    --data-dir data/transformer_comparison/splits_70_15_15
 sbatch train_sbatch.sh compare --train
-```
 
-After the job completes, generate the table:
-
-```bash
-bash train_sbatch.sh compare
-```
-
-Output: `results/transformer_comparison/comparison.md`.
-
-## RoBERTa-large ablation
-
-Run Control, +INC, +SUB and +INC+SUB with RoBERTa-large Q+Product, seed 42.
-After the comparison has completed, prepare auxiliary data and submit training:
-
-```bash
 python src/evaluate_transformer_ablation.py --prepare-only
 sbatch train_sbatch.sh ablation --train
 ```
 
-The job trains INC/SUB when needed and generates the four-run table.
-To display the completed table again:
+Reprint finished tables:
 
 ```bash
+bash train_sbatch.sh compare
 bash train_sbatch.sh ablation
-```
-
-Outputs: `results/roberta_large_ablation_seed42/ablation.md` and
-`results/roberta_large_ablation_seed42/ablation_results.csv`.
-
-Training uses the resources and `logs/job_<JOB_ID>.out` / `.err` paths in
-`train_sbatch.sh`. Activate `humor` before submitting. Run
-`bash train_sbatch.sh --help` for other options.
-
-## Monitor a job
-
-```bash
-squeue -u "$USER"
-tail -f logs/job_<JOB_ID>.out
-scancel <JOB_ID>
 ```

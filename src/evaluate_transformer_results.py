@@ -57,17 +57,25 @@ def check_hash(path, expected):
         raise ValueError(f"{path}: SHA-256 does not match the evaluation record")
 
 
-def verify_comparison_run(folder, manifest, model, input_type, data_dir):
+def verify_comparison_run(folder, manifest, model, input_type, data_dir, seed=42):
     """Validate actual trainer outputs; do not rely on a historical archive layout."""
     config = read_json(folder / "run.json")
     history = read_json(folder / "history.json")
     saved = read_json(folder / "test_metrics.json")
-    expected = {"model": model, "input": input_type, "seed": 42, "ablation": None,
+    expected = {"model": model, "input": input_type, "seed": seed, "ablation": None,
                 "validation_only": False, "epochs": manifest["epochs"], "batch_size": manifest["batch_size"],
                 "device": manifest["device"], "torch": manifest["torch"], "transformers": manifest["transformers"],
-                "max_length": 128, "lr": 2e-5, "precision": "fp32", "fixed_padding": True,
+                "max_length": 128, "lr": 2e-5,
+                # Read the precision the run actually recorded: bf16 on the H800
+                # changes run.json, so a hard-coded "fp32" would reject valid runs.
+                "precision": config.get("precision"), "fixed_padding": True,
                 "gradient_accumulation_steps": 1, "gradient_checkpointing_enabled": False,
-                "bf16": False, "weight_decay": 0.01, "warmup_ratio": 0.1}
+                "bf16": config.get("bf16"), "weight_decay": 0.01, "warmup_ratio": 0.1}
+    if config.get("precision") not in {"auto", "bf16", "fp16", "fp32"}:
+        raise ValueError(f"{folder}: unexpected precision {config.get('precision')!r}")
+    # The device must be CUDA: a CPU run is not a comparable result.
+    if manifest["device"] != "cuda":
+        raise ValueError(f"{folder}: manifest device is {manifest['device']!r}, expected 'cuda'")
     for field, value in expected.items():
         if config.get(field) != value:
             raise ValueError(f"{folder}: unexpected {field}; expected {value!r}")
@@ -91,7 +99,7 @@ def verify_comparison_run(folder, manifest, model, input_type, data_dir):
     if saved["test_rows"] != len(labels) or set(labels) != {0, 1}:
         raise ValueError(f"{folder}: incorrect test row count or labels")
     score = score_predictions(folder / "predictions.csv", labels, folder / "test_metrics.json", saved)
-    return {"model": model, "input": input_type, "seed": 42, "best_epoch": saved["best_epoch"],
+    return {"model": model, "input": input_type, "seed": seed, "best_epoch": saved["best_epoch"],
             "validation_macro_f1": saved["validation_macro_f1"], **score}
 
 
@@ -99,29 +107,36 @@ def make_current_comparison(root, data_dir=None):
     if not (root / "comparison.json").is_file():
         raise ValueError("No independent comparison outputs found. Run src/train_transformer_comparison.py first.")
     manifest = read_json(root / "comparison.json")
-    if (manifest.get("format") != "independent_transformer_comparison_v1" or manifest.get("seed") != 42
+    seeds = manifest.get("seeds") or [manifest.get("seed", 42)]
+    if (manifest.get("format") not in {"independent_transformer_comparison_v1", "independent_transformer_comparison_v2"}
         or manifest.get("models") != list(CURRENT_BACKBONES) or manifest.get("inputs") != list(CURRENT_INPUTS)):
-        raise ValueError("Expected the seed-42 comparison manifest produced by train_transformer_comparison.py")
+        raise ValueError("Expected the comparison manifest produced by train_transformer_comparison.py")
     data_dir = data_dir or (root / manifest["data_dir"]).resolve()
-    lines = ["### Independent Transformer comparison (seed 42)", "",
-             "| Backbone | Input | Best epoch | Validation macro-F1 | Test accuracy | Test macro-F1 |",
-             "|---|---|---:|---:|---:|---:|"]
+    lines = ["### Transformer input comparison (shared unbiased test, seeds " + ", ".join(map(str, seeds)) + ")", "",
+             "| BACKBONE | INPUT | TEST ACCURACY | MEAN MACRO-F1 |",
+             "|---|---|---:|---:|"]
     rows = []
     for model in CURRENT_BACKBONES:
         for mode in CURRENT_INPUTS:
-            folder = root / f"{model}_{mode}_seed42"
-            row = verify_comparison_run(folder, manifest, model, mode, data_dir)
-            rows.append(row)
+            scored = [
+                verify_comparison_run(root / f"{model}_{mode}_seed{seed}", manifest, model, mode, data_dir, seed)
+                for seed in seeds
+            ]
+            accuracy = [row["accuracy"] for row in scored]
+            f1 = mean(row["macro_f1"] for row in scored)
+            accuracy_sd = stdev(accuracy) if len(accuracy) > 1 else 0.0
             label = "Question only" if mode == "qonly" else "Question + Product"
-            lines.append(f"| {model} | {label} | {row['best_epoch']} | {row['validation_macro_f1']:.4f} | "
-                         f"{row['accuracy']:.2%} | {row['macro_f1']:.4f} |")
+            lines.append(
+                f"| {model.upper()} | {label} | {mean(accuracy):.2%} ± {accuracy_sd * 100:.2f} | {f1:.4f} |"
+            )
+            rows.append({"model": model, "input": mode, "validation_macro_f1": mean(row["validation_macro_f1"] for row in scored)})
     highest = max(row["validation_macro_f1"] for row in rows)
     winners = [f"{r['model']} ({r['input']})" for r in rows if r["validation_macro_f1"] == highest]
     sizes = manifest["data"]["rows"]
     lines.extend(["", "Highest validation macro-F1: " + ", ".join(winners) + ".",
                   f"Shared split: train {sizes['train']:,}, validation {sizes['validation']:,}, test {sizes['test']:,}.",
                   "Split policy: " + manifest["data"]["split_policy"] + ".",
-                  "Single seed; no three-seed mean or standard deviation is claimed.",
+                  f"Accuracy is the mean ± sample SD across seeds {seeds}.",
                   "The original TensorFlow DeBERTa-Small optimization experiments are separate and are not ranked in this table.",
                   "This table does not launch an ablation or select a checkpoint using test scores."])
     return "\n".join(lines)
@@ -214,7 +229,7 @@ def make_comparison(final_test, test_csv, matched_results=None):
     lines = [
         "### Transformer input comparison (unbiased test, seeds 42–44)",
         "",
-        "| Backbone | Input | Test accuracy (mean ± sample SD) | Mean macro-F1 |",
+        "| BACKBONE | INPUT | TEST ACCURACY | MEAN MACRO-F1 |",
         "|---|---|---:|---:|",
     ]
     local = {}
@@ -246,8 +261,8 @@ def make_comparison(final_test, test_csv, matched_results=None):
                 "source": "matched local" if mode == "qproduct" and model in local else "SuperPOD",
             })
             lines.append(
-                f"| {name} | {input_label} | {accuracy_mean:.2%} ± "
-                f"{accuracy_sd * 100:.2f} pp | {f1:.4f} |"
+                f"| {name.upper().replace(' ', '-')} | {input_label} | {accuracy_mean:.2%} ± "
+                f"{accuracy_sd * 100:.2f} | {f1:.4f} |"
             )
 
     if local:
@@ -284,6 +299,7 @@ def main():
     parser.add_argument("--test-csv", type=Path, help="Original unbiased test.csv for historical archive replay")
     parser.add_argument("--matched-results", type=Path, help="Results directory with the six matched local runs")
     parser.add_argument("--selection-out", type=Path, help="Historical archive mode only: new JSON for its ablation report")
+    parser.add_argument("--force", action="store_true", help="Overwrite an existing (differing) comparison.md report")
     args = parser.parse_args()
     try:
         if args.final_test is None:
@@ -294,8 +310,9 @@ def main():
             output = args.report_out or root / "comparison.md"
             text = report + "\n"
             if output.exists():
-                if output.read_text(encoding="utf-8") != text:
-                    raise ValueError("Existing report differs; use a new --report-out")
+                if output.read_text(encoding="utf-8") != text and not args.force:
+                    raise ValueError("Existing report differs; rerun with --force to overwrite")
+                output.write_text(text, encoding="utf-8")
             else:
                 output.parent.mkdir(parents=True, exist_ok=True)
                 output.write_text(text, encoding="utf-8")

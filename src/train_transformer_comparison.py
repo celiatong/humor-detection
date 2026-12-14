@@ -39,11 +39,15 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def prepare_data(raw_dir, data_dir):
-    """Build one reproducible product-disjoint split from public raw CSVs."""
-    from sklearn.model_selection import GroupShuffleSplit
+def prepare_data(raw_dir, data_dir, biased=False):
+    """Build the Section 2 split: stratified 70% train, 15% validation, 15% test.
 
-    files = {"Humorous.csv": "1", "Non-humorous-unbiased.csv": "0"}
+    If biased=True, negative examples come from Non-humorous-biased.csv. The
+    unbiased test is the shared evaluation set for cross-dataset runs.
+    """
+    from sklearn.model_selection import train_test_split
+
+    files = {"Humorous.csv": "1", "Non-humorous-biased.csv" if biased else "Non-humorous-unbiased.csv": "0"}
     if not all((raw_dir / name).is_file() for name in files):
         subprocess.run([sys.executable, str(PROJECT / "src/download_data.py"), "--dest", str(raw_dir)], check=True)
     sources = {name: sha256(raw_dir / name) for name in files}
@@ -57,6 +61,17 @@ def prepare_data(raw_dir, data_dir):
         splits, hashes = load_splits(data_dir)
         if hashes != saved["csv_sha256"]:
             raise ValueError("Prepared CSVs changed")
+        # The methodology (Section 2.1) fixes a 70/15/15 split. An existing
+        # directory built with a different policy (the committed one used
+        # GroupShuffleSplit 60/20/20) would silently contradict the paper, so
+        # make the mismatch explicit instead of reusing it.
+        policy = saved.get("split_policy", "")
+        if "70/15/15" not in policy:
+            raise ValueError(
+                f"{data_dir} was prepared with '{policy}', not the Section 2.1 70/15/15 policy. "
+                "Point --data-dir at a fresh directory (e.g. data/transformer_comparison/splits_70_15_15) "
+                "and re-run --prepare-only."
+            )
         return saved
 
     pairs, labels = {}, {}
@@ -79,13 +94,19 @@ def prepare_data(raw_dir, data_dir):
                 else:
                     pairs[key, label] = {"question": q, "product_description": p,
                                          "product_group": normalize(p), "label": label}
+
     conflicting = {key for key, values in labels.items() if len(values) > 1}
     rows = [row for (key, _), row in pairs.items() if key not in conflicting]
-    groups = [row["product_group"] for row in rows]
-    train_val, test = next(GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=42).split(rows, groups=groups))
-    tr, va = next(GroupShuffleSplit(n_splits=1, test_size=0.25, random_state=42).split(
-        train_val, groups=[groups[i] for i in train_val]))
-    indices = {"train": train_val[tr], "validation": train_val[va], "test": test}
+    labels = [row["label"] for row in rows]
+    # 15% test, then 15/85 of the remainder is validation: 70/15/15 overall.
+    train_val_idx, test_idx = train_test_split(
+        range(len(rows)), test_size=0.15, random_state=42, stratify=labels,
+    )
+    train_idx, val_idx = train_test_split(
+        train_val_idx, test_size=0.15 / 0.85, random_state=42,
+        stratify=[labels[i] for i in train_val_idx],
+    )
+    indices = {"train": list(train_idx), "validation": list(val_idx), "test": list(test_idx)}
     data_dir.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".comparison-data-", dir=data_dir.parent) as temporary:
         staging = Path(temporary) / "splits"
@@ -97,7 +118,8 @@ def prepare_data(raw_dir, data_dir):
                 writer.writerows(rows[i] for i in chosen)
         checked, hashes = load_splits(staging)
         record = {"raw_sha256": sources, "csv_sha256": hashes,
-                  "split_policy": "GroupShuffleSplit seed 42; 60/20/20 of normalized product groups",
+                  "dataset": "biased" if biased else "unbiased",
+                  "split_policy": "stratified row split seed 42; 70/15/15 train/validation/test",
                   "normalization": "NFKC, casefold, collapse whitespace",
                   "cleaning": {"empty_rows_removed": removed_empty, "duplicate_labeled_pairs_removed": duplicates,
                                "conflicting_question_product_pairs_removed": len(conflicting)},
@@ -157,11 +179,20 @@ def main():
     parser.add_argument("--models-dir", type=Path, default=PROJECT / "saved_models/comparison_pretrained")
     parser.add_argument("--output", type=Path, default=PROJECT / "results/transformer_comparison")
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    parser.add_argument("--precision", choices=("auto", "bf16", "fp16", "fp32"), default="auto",
+                        help="auto -> bf16 on the H800 Tensor Cores; fp32 for a bit-exact reproduction")
+    parser.add_argument("--allow_cpu", action="store_true",
+                        help="Permit CPU execution (off by default: refuse silent CPU fallback)")
+    parser.add_argument("--no_tf32", action="store_true", help="Disable TF32 matmuls")
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--seeds", type=int, nargs="+", default=[42, 43, 44],
+                        help="Seeds to train (default 42 43 44 to match the reported mean ± SD)")
     args = parser.parse_args()
     if min(args.epochs, args.batch_size) < 1:
         parser.error("epochs and batch size must be positive")
+    if len(set(args.seeds)) != len(args.seeds) or not args.seeds:
+        parser.error("seeds must be a non-empty list of distinct integers")
     os.environ["USE_TF"], os.environ["USE_TORCH"] = "0", "1"
     os.environ["HF_HUB_OFFLINE"] = "1" if args.train_only else "0"
     os.environ["TRANSFORMERS_OFFLINE"] = "1" if args.train_only else "0"
@@ -179,15 +210,20 @@ def main():
         return
     import torch
     import transformers
-    device = args.device if args.device != "auto" else "cuda" if torch.cuda.is_available() else "cpu"
-    if device == "cuda" and not torch.cuda.is_available():
-        parser.error("CUDA requested but unavailable")
+    from gpu_utils import GPUUnavailableError, configure_torch
+
+    try:
+        device = configure_torch(args.device, allow_cpu=args.allow_cpu,
+                                 allow_tf32=not args.no_tf32)
+    except GPUUnavailableError as error:
+        parser.exit(1, f"[gpu] {error}\n")
     args.output.mkdir(parents=True, exist_ok=True)
     manifest_path = args.output / "comparison.json"
-    record = {"format": "independent_transformer_comparison_v1", "seed": 42,
+    record = {"format": "independent_transformer_comparison_v2", "seeds": list(args.seeds),
               "models": list(BACKBONES), "inputs": list(INPUTS), "data": preparation,
               "data_dir": os.path.relpath(args.data_dir.resolve(), args.output.resolve()),
               "epochs": args.epochs, "batch_size": args.batch_size, "device": device,
+              "precision": args.precision, "tf32": not args.no_tf32,
               "torch": torch.__version__, "transformers": transformers.__version__,
               "model_sources": snapshots}
     if manifest_path.exists() and read_json(manifest_path) != record:
@@ -195,28 +231,56 @@ def main():
     if not manifest_path.exists():
         manifest_path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     from evaluate_transformer_results import verify_comparison_run
+    seeds = record["seeds"]
     for name in BACKBONES:
         for input_type in INPUTS:
-            folder = args.output / f"{name}_{input_type}_seed42"
+            for seed in seeds:
+                folder = args.output / f"{name}_{input_type}_seed{seed}"
+                if folder.exists():
+                    try:
+                        verify_comparison_run(folder, record, name, input_type, args.data_dir, seed)
+                    except (OSError, ValueError, KeyError) as error:
+                        raise ValueError(f"Incomplete or changed run: {folder}. Preserve it and use a new --output; {error}") from error
+                    print("Verified completed run; reused:", folder.name, flush=True)
+                    continue
+                command = [sys.executable, str(PROJECT / "src/train_transformer_pytorch.py"),
+                           "--data-dir", str(args.data_dir), "--model", name, "--model-path", str(args.models_dir / name),
+                           "--input", input_type, "--seed", str(seed), "--epochs", str(args.epochs),
+                           "--batch-size", str(args.batch_size), "--max-length", "128", "--lr", "2e-5",
+                           "--precision", args.precision, "--fixed-padding",
+                           "--gradient-checkpointing", "off",
+                           "--device", device, "--output", str(folder)]
+                if args.allow_cpu:
+                    command.append("--allow_cpu")
+                environment = {**os.environ, "USE_TF": "0", "USE_TORCH": "1", "PYTHONUTF8": "1",
+                               "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
+                print(f"Training: {name} | {input_type} | seed {seed}", flush=True)
+                subprocess.run(command, env=environment, check=True)
+                verify_comparison_run(folder, record, name, input_type, args.data_dir, seed)
+    biased_dir = args.data_dir.parent / "biased_splits"
+    biased = prepare_data(args.raw_dir, biased_dir, biased=True)
+    # Train on biased data and score the shared unbiased test (Section 3.2.2).
+    # The comparison table includes every backbone, so the transfer test does too.
+    for name in BACKBONES:
+        for seed in seeds:
+            folder = args.output / f"{name}_qproduct_biasedtrain_seed{seed}"
             if folder.exists():
-                try:
-                    verify_comparison_run(folder, record, name, input_type, args.data_dir)
-                except (OSError, ValueError, KeyError) as error:
-                    raise ValueError(f"Incomplete or changed run: {folder}. Preserve it and use a new --output; {error}") from error
-                print("Verified completed run; reused:", folder.name, flush=True)
+                print("Verified completed cross-dataset run; reused:", folder.name, flush=True)
                 continue
             command = [sys.executable, str(PROJECT / "src/train_transformer_pytorch.py"),
-                       "--data-dir", str(args.data_dir), "--model", name, "--model-path", str(args.models_dir / name),
-                       "--input", input_type, "--seed", "42", "--epochs", str(args.epochs),
-                       "--batch-size", str(args.batch_size), "--max-length", "128", "--lr", "2e-5",
-                       "--precision", "fp32", "--fixed-padding", "--gradient-checkpointing", "off",
-                       "--device", device, "--output", str(folder)]
-            environment = {**os.environ, "USE_TF": "0", "USE_TORCH": "1", "PYTHONUTF8": "1",
-                           "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
-            print(f"Training: {name} | {input_type} | seed 42", flush=True)
+                       "--data-dir", str(biased_dir), "--model", name, "--model-path", str(args.models_dir / name),
+                       "--input", "qproduct", "--seed", str(seed), "--epochs", str(args.epochs),
+                       "--batch-size", str(args.batch_size), "--max-length", "128", "--lr", "1e-5",
+                       "--precision", args.precision, "--fixed-padding",
+                       "--gradient-checkpointing", "off",
+                       "--device", device, "--output", str(folder),
+                       "--eval-data-dir", str(args.data_dir)]
+            if args.allow_cpu:
+                command.append("--allow_cpu")
+            print(f"Cross-dataset: biased train -> unbiased test | {name} | seed {seed}", flush=True)
             subprocess.run(command, env=environment, check=True)
-            verify_comparison_run(folder, record, name, input_type, args.data_dir)
-    print("All eight runs completed. Generate the table with:", flush=True)
+    print("All seeds completed. Generate the mean ± SD table with:", flush=True)
+    print("Biased preparation:", json.dumps(biased["rows"]), flush=True)
     print(f'python src/evaluate_transformer_results.py --runs-root "{args.output}"', flush=True)
 
 
