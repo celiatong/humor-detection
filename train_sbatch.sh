@@ -141,6 +141,16 @@ fi
 
 conda activate humor
 
+# `conda activate` does not always move this env ahead of the shared Anaconda
+# on PATH, so `python` can remain /cm/shared/apps/Anaconda3/.../python (3.11).
+if [[ -z "${CONDA_PREFIX:-}" || ! -x "$CONDA_PREFIX/bin/python" ]]; then
+    echo "[ERROR] humor environment is not active" >&2
+    exit 1
+fi
+export PATH="$CONDA_PREFIX/bin:$PATH"
+hash -r
+echo "[INFO] Active Python: $(command -v python) ($(python -V 2>&1))"
+
 # ==============================================================================
 # 🚀 FIX: Dynamic path discovery of Conda-installed CUDA/cuDNN libraries
 # ==============================================================================

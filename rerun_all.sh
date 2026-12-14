@@ -148,6 +148,13 @@ module load Anaconda3 slurm 2>/dev/null || true
 module load cuda 2>/dev/null || true
 source "\$(conda info --base)/etc/profile.d/conda.sh"
 conda activate humor
+if [[ -z "\${CONDA_PREFIX:-}" || ! -x "\$CONDA_PREFIX/bin/python" ]]; then
+    echo "[ERROR] humor environment is not active" >&2
+    exit 1
+fi
+export PATH="\$CONDA_PREFIX/bin:\$PATH"
+hash -r
+echo "[INFO] Active Python: \$(command -v python) (\$(python -V 2>&1))"
 SITE=\$(python -c 'import site; print(site.getsitepackages()[0])')
 NVIDIA=\$(find \$SITE/nvidia/*/lib/ -maxdepth 0 -type d 2>/dev/null | paste -sd ':' -)
 export LD_LIBRARY_PATH=\${NVIDIA:-}:\$CONDA_PREFIX/lib:\${LD_LIBRARY_PATH:-}
