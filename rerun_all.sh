@@ -179,6 +179,29 @@ if [[ ! -f data/Non-humorous-biased.csv && ! -f data/Non-humours-biased.csv ]]; 
 fi
 if [[ $DRY_RUN -eq 0 ]]; then mkdir -p logs results; fi
 
+# Baseline and DeBERTa Run 3 train the SUB extractor before any model run.
+# That extractor reads data/ablation_auxiliary/sub_data, so it must be prepared
+# on the login node (it downloads Amazon 2023 files) before the GPU jobs start.
+if [[ $NEEDS_NETWORK -eq 1 && ! -f data/ablation_auxiliary/sub_data/train.csv ]]; then
+    log "preparing SUB data before baseline (needs network)"
+    run python - <<'PY'
+from pathlib import Path
+import pandas as pd
+from evaluate_transformer_ablation import prepare_sub, text_key, AUX_PROFILE
+
+root = Path("data/ablation_auxiliary")
+excluded = set()
+for name in ("Humorous.csv", "Non-humorous-biased.csv", "Non-humorous-unbiased.csv"):
+    frame = pd.read_csv(Path("data") / name, dtype=str, keep_default_na=False)
+    for column in ("question", "product_description"):
+        if column in frame:
+            excluded.update(text_key(value) for value in frame[column])
+excluded.discard("")
+prepare_sub(root, {"profile": AUX_PROFILE, "seed": 42, "source": "pqa_csv"}, excluded)
+print("SUB data ready:", root / "sub_data")
+PY
+fi
+
 # =============================================================================
 # Stage 1 — classical baselines (100 / 1000 epochs)
 # =============================================================================

@@ -869,7 +869,7 @@ def run_current(args):
     manifest = {"format": "roberta_large_ablation_seed42_v1", "settings": settings,
                 "comparison_manifest_sha256": sha256(comparison_path), "splits": data_log,
                 "data_dir": os.path.relpath(data_dir, args.output.resolve()), "auxiliary_sha256": auxiliary}
-    if args.output.exists() and not (args.output / "ablation.json").is_file():
+    if args.output.exists() and any(args.output.iterdir()) and not (args.output / "ablation.json").is_file():
         raise ValueError("Existing output has no ablation record; use a new --output")
     args.output.mkdir(parents=True, exist_ok=True)
     write_matching(args.output / "ablation.json", json.dumps(manifest, indent=2) + "\n")
