@@ -189,8 +189,28 @@ if [[ $DRY_RUN -eq 0 ]]; then mkdir -p logs results; fi
 # Baseline and DeBERTa Run 3 train the SUB extractor before any model run.
 # That extractor reads data/ablation_auxiliary/sub_data, so it must be prepared
 # on the login node (it downloads Amazon 2023 files) before the GPU jobs start.
-if [[ $NEEDS_NETWORK -eq 1 && ! -f data/ablation_auxiliary/sub_data/train.csv ]]; then
-    log "preparing SUB data before baseline (needs network)"
+# GPU nodes often have no outbound network, so a missing cache fails the job
+# inside train_sub() rather than downloading there. Prepare it here whenever
+# the login node can reach the source, even if NEEDS_NETWORK was left unset.
+if [[ ! -f data/ablation_auxiliary/sub_data/train.csv \
+   || ! -f data/ablation_auxiliary/sub_data/validation.csv ]]; then
+    if ! python - <<'PY'
+import urllib.request
+url = "https://mcauleylab.ucsd.edu/public_datasets/data/amazon_2023/raw/meta_categories/meta_All_Beauty.jsonl.gz"
+try:
+    urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=15).close()
+except Exception:
+    raise SystemExit(1)
+PY
+    then
+        if want_stage baseline || want_stage deberta; then
+            echo "Missing data/ablation_auxiliary/sub_data and the login node cannot reach Amazon 2023." >&2
+            echo "Prepare it where the network works: NEEDS_NETWORK=1 ./rerun_all.sh --stages baseline" >&2
+            exit 2
+        fi
+        warn "SUB data is not prepared; baseline and deberta-run3 will fail until it is"
+    else
+    log "preparing SUB data before baseline (login node has network)"
     run python - <<'PY'
 from pathlib import Path
 import pandas as pd
@@ -207,6 +227,7 @@ excluded.discard("")
 prepare_sub(root, {"profile": AUX_PROFILE, "seed": 42, "source": "pqa_csv"}, excluded)
 print("SUB data ready:", root / "sub_data")
 PY
+    fi
 fi
 
 # =============================================================================

@@ -463,6 +463,10 @@ if __name__ == "__main__":
         help="Restore the best validation-loss checkpoint (matches the Transformer protocol).",
     )
     parser.add_argument("--patience", type=int, default=3, help="Early-stopping patience")
+    parser.add_argument(
+        "--seed", type=int, default=42,
+        help="Seed for Python, NumPy, TensorFlow, and the train/val/test split.",
+    )
     parser.add_argument("--resume", action="store_true",
                         help="Skip dataset/model pairs already saved in the live Excel.")
     parser.add_argument("--data_dir", type=str, default=None, help="Directory holding the PQA CSVs")
