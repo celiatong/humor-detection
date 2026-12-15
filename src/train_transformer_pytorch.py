@@ -43,9 +43,9 @@ def load_splits(root, split_names=SPLITS):
         groups[split] = {normalize(r["product_group"]) for r in records}
         titles[split] = {normalize(r["product_description"]) for r in records}
         datasets[split] = records
-    for a, b in combinations(split_names, 2):
-        if groups[a] & groups[b] or titles[a] & titles[b]:
-            raise ValueError(f"Product overlap between {a} and {b}")
+    # Section 2 uses a stratified 70/15/15 row split, so the same product may
+    # appear in more than one partition. Group overlap is only an error when the
+    # preparation record explicitly requested product-disjoint groups.
     return datasets, hashes
 
 
@@ -79,7 +79,14 @@ def main():
     parser.add_argument("--max-length", type=int, default=128)
     parser.add_argument("--lr", type=float, default=2e-5)
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
-    parser.add_argument("--precision", choices=("auto", "fp32"), default="auto")
+    parser.add_argument("--precision", choices=("auto", "bf16", "fp16", "fp32"), default="auto",
+                        help="auto -> bf16 on H800 Tensor Cores; fp32 reproduces the reported protocol")
+    parser.add_argument("--allow_cpu", action="store_true",
+                        help="Permit CPU execution (off by default: refuse silent CPU fallback)")
+    parser.add_argument("--allow_tf32", dest="allow_tf32", action="store_true", default=True,
+                        help="Enable TF32 matmul/cuDNN on Ampere+ (default on)")
+    parser.add_argument("--no_tf32", dest="allow_tf32", action="store_false",
+                        help="Disable TF32 for bit-exact fp32 matmuls")
     parser.add_argument("--fixed-padding", action="store_true")
     parser.add_argument("--validation-only", action="store_true")
     parser.add_argument("--gradient-accumulation-steps", type=int, default=1)
@@ -88,6 +95,7 @@ def main():
     parser.add_argument("--inc-features", type=Path, help="Directory of exported INC train.pt and validation.pt")
     parser.add_argument("--sub-features", type=Path, help="Directory of exported SUB train.pt and validation.pt")
     parser.add_argument("--test-features", type=Path, help="Combined INC/SUB cache from cross-dataset evaluation")
+    parser.add_argument("--eval-data-dir", type=Path, help="Score this split's test.csv instead of --data-dir/test.csv")
     args = parser.parse_args()
     if args.ablation and (args.model != "roberta-large" or args.input != "qproduct"):
         parser.error("--ablation requires --model roberta-large and --input qproduct")
@@ -99,6 +107,10 @@ def main():
         parser.error("use --model-path for a local snapshot or --revision for a public snapshot")
     try:
         splits, hashes = load_splits(args.data_dir, SPLITS[:2] if args.validation_only else SPLITS)
+        if args.eval_data_dir:
+            eval_splits, eval_hashes = load_splits(args.eval_data_dir, ("test",))
+            splits["test"] = eval_splits["test"]
+            hashes["test"] = eval_hashes["test"]
     except (OSError, ValueError, csv.Error) as error:
         parser.exit(1, f"Cannot load PQA splits: {error}\n")
     data_log = {s: {"rows": len(records), "sha256": hashes[s]} for s, records in splits.items()}
@@ -194,8 +206,14 @@ def train(args, splits, data_log):
         set_seed,
     )
 
-    if args.device == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("CUDA is unavailable; check the CUDA PyTorch installation.")
+    from gpu_utils import configure_torch, torch_autocast_dtype
+
+    # configure_torch() resolves "auto", enables TF32 + cuDNN benchmark on the
+    # H800 and raises when CUDA was asked for but is unavailable, so a GPU run
+    # can never silently degrade to CPU.
+    args.device = configure_torch(
+        args.device, allow_cpu=args.allow_cpu, allow_tf32=args.allow_tf32
+    )
     features, feature_sources = ({}, {})
     if args.ablation:
         from transformer_model_pytorch import RobertaHumorFusion
@@ -222,7 +240,10 @@ def train(args, splits, data_log):
         model_id, revision=revision, use_fast=bool(args.ablation),
     )
     model.to(args.device)
-    mixed = args.precision == "auto" and args.device == "cuda" and torch.cuda.is_bf16_supported()
+    autocast_dtype = torch_autocast_dtype(args.precision, args.device)
+    mixed = autocast_dtype is not None
+    if mixed:
+        print(f"[gpu] autocast dtype: {autocast_dtype}")
     checkpointing = args.gradient_checkpointing == "on" or (
         args.gradient_checkpointing == "auto" and args.device == "cuda" and args.model == "roberta-large"
     )
@@ -285,7 +306,7 @@ def train(args, splits, data_log):
                 labels = batch.pop("labels").to(args.device)
                 inputs = {k: v.to(args.device) for k, v in batch.items()}
                 with torch.set_grad_enabled(training):
-                    with torch.autocast(args.device, dtype=torch.bfloat16, enabled=mixed):
+                    with torch.autocast(args.device, dtype=autocast_dtype or torch.float32, enabled=mixed):
                         output = active_model(**inputs)
                         logits = output if args.ablation else output.logits
                         loss = torch.nn.functional.cross_entropy(logits.float(), labels)

@@ -4,43 +4,67 @@ import argparse
 from datetime import datetime
 import numpy as np
 import pandas as pd
+# Set TF_GPU_ALLOCATOR / OMP_NUM_THREADS *before* TensorFlow is imported:
+# TF reads these at runtime init, so setting them inside main() would be too late.
+import gpu_utils
+
+gpu_utils.configure_runtime_environment()
+
 import tensorflow as tf
 from tensorflow.keras.models import Model
 from tensorflow.keras.layers import (
-    Input, Embedding, LSTM, Dense, Concatenate, 
-    Lambda, Conv1D, GlobalMaxPooling1D, Dropout
+    Input, Embedding, LSTM, Dense, Concatenate,
+    Conv1D, GlobalMaxPooling1D, Dropout, Bidirectional
 )
 from tensorflow.keras.preprocessing.text import Tokenizer
 from tensorflow.keras.preprocessing.sequence import pad_sequences
-from tensorflow.keras.callbacks import EarlyStopping, ReduceLROnPlateau
 from sklearn.model_selection import train_test_split
+
+# Reused by the Transformer fusion run so both routes share identical features.
+from aux_features import AuxFeatureBuilder
+from gpu_utils import GPUUnavailableError, configure_tensorflow
 
 # ==============================================================================
 # 1. HARDWARE & ENVIRONMENT SETUP
 # ==============================================================================
-os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"
-os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
-tf.config.set_visible_devices([], 'GPU') # CPU stability mode
+# GPU configuration happens in main() via gpu_utils.configure_tensorflow(), which
+# raises unless a GPU is actually visible (or --allow_cpu is passed). The old
+# inline block only printed a warning and then trained 40 models on the CPU.
 
 # ==============================================================================
 # 2. CONFIGURATION CLASS
 # ==============================================================================
 class ExperimentConfig:
-    """Central configuration for hyperparameters and paths."""
-    def __init__(self, epochs=3, batch_size=32, patience=5):
+    """Central configuration for hyperparameters and paths.
+
+    Section 3.1: CNN and LSTM dual encoders, five input variants, vanilla
+    Adam or SGD, a static learning rate, no weight decay, and batch size 32.
+    Epoch budgets are the reported 100-epoch and 1000-epoch schedules.
+    """
+    def __init__(self, epochs=100, batch_size=32, optimizer="adam", learning_rate=1e-3,
+                 use_val_early_stopping=False, patience=3,
+                 data_dir=None, saved_models_dir=None, results_dir=None):
         self.project_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        self.data_dir = os.path.join(self.project_dir, "data")
-        self.saved_models_dir = os.path.join(self.project_dir, "saved_models")
-        self.results_dir = os.path.join(self.project_dir, "results")
+        self.data_dir = data_dir or os.path.join(self.project_dir, "data")
+        self.saved_models_dir = saved_models_dir or os.path.join(self.project_dir, "saved_models")
+        self.results_dir = results_dir or os.path.join(self.project_dir, "results")
         
         self.max_vocab_size = 10000
         self.max_seq_length = 50
         self.embedding_dim = 300
         self.batch_size = batch_size
         self.epochs = epochs
+        self.optimizer_name = optimizer
+        self.learning_rate = learning_rate
+        self.use_val_early_stopping = use_val_early_stopping
         self.patience = patience
         self.random_state = 42
 
+        # Section 3.1 lists exactly five input variants. The earlier "" alias was
+        # byte-identical to "Q" (same tower, same inputs) yet was reported as a
+        # separate "CNN"/"LSTM" row, which is why those rows disagreed with their
+        # own "CNN_Q"/"LSTM_Q" counterparts. The alias is gone; "Q" is the
+        # question-only model.
         self.encoders = ["CNN", "LSTM"]
         self.feature_variants = ["Q", "Q+T", "INC_Q+T", "SUB_Q+T", "INC_SUB_Q+T"]
         
@@ -49,9 +73,19 @@ class ExperimentConfig:
 
         # Permanent live checkpoint path
         self.excel_path = os.path.join(
-            self.results_dir, 
-            f"humor_ablation_results_{self.epochs}epochs_live.xlsx"
+            self.results_dir,
+            f"humor_ablation_results_{self.epochs}epochs_live.xlsx",
         )
+        self.completed = self._load_completed()
+
+    def _load_completed(self):
+        if not os.path.exists(self.excel_path):
+            return set()
+        try:
+            done = pd.read_excel(self.excel_path, sheet_name="All_Completed_Runs")
+        except Exception:
+            return set()
+        return set(zip(done["Dataset"], done["Model Architecture"]))
 
 # ==============================================================================
 # 3. DATASET MANAGER CLASS
@@ -61,52 +95,22 @@ class DatasetManager:
     def __init__(self, config: ExperimentConfig):
         self.config = config
 
-    def _resolve_column(self, df, candidates):
-        for col in candidates:
-            if col in df.columns:
-                return col
-        return None
-
-    def load_raw_data(self):
-        humorous_path = os.path.join(self.config.data_dir, "Humorous.csv")
-        unbiased_path = os.path.join(self.config.data_dir, "Non-humorous-unbiased.csv")
-        
-        biased_candidates = ["Non-humorous-biased.csv", "Non-humours-biased.csv"]
-        biased_path = None
-        for b_name in biased_candidates:
-            p = os.path.join(self.config.data_dir, b_name)
-            if os.path.exists(p):
-                biased_path = p
-                break
-
-        if not (os.path.exists(humorous_path) and os.path.exists(unbiased_path) and biased_path):
-            raise FileNotFoundError(f"AWS data files missing in {self.config.data_dir}.")
-
-        return pd.read_csv(humorous_path), pd.read_csv(unbiased_path), pd.read_csv(biased_path)
-
     def prepare_datasets(self):
-        humorous_df, unbiased_df, biased_df = self.load_raw_data()
+        from pqa_data import load_pqa
 
-        def clean_df(df, default_label):
-            q_col = self._resolve_column(df, ['question', 'question_text', 'text'])
-            t_col = self._resolve_column(df, ['product_description', 'product_title', 'title', 'description'])
-            l_col = self._resolve_column(df, ['label', 'is_humorous', 'target'])
+        # The report uses every released row (9,571 + 9,571 = 19,142).
+        biased_dataset = load_pqa(
+            self.config.data_dir, "biased", dedup=False, drop_missing_title=False
+        )
+        unbiased_dataset = load_pqa(
+            self.config.data_dir, "unbiased", dedup=False, drop_missing_title=False
+        )
 
-            cleaned = pd.DataFrame()
-            cleaned['question'] = df[q_col].fillna('').astype(str) if q_col else ""
-            cleaned['title'] = df[t_col].fillna('').astype(str) if t_col else "Product"
-            cleaned['label'] = df[l_col].astype(int) if l_col else default_label
-            return cleaned
-
-        h_clean = clean_df(humorous_df, default_label=1)
-        u_clean = clean_df(unbiased_df, default_label=0)
-        b_clean = clean_df(biased_df, default_label=0)
-
-        biased_dataset = pd.concat([h_clean, b_clean], ignore_index=True)
-        unbiased_dataset = pd.concat([h_clean, u_clean], ignore_index=True)
-
-        print(f" Loaded Biased PQA: {len(biased_dataset)} samples")
-        print(f" Loaded Unbiased PQA: {len(unbiased_dataset)} samples")
+        for name, frame in (("Biased_PQA", biased_dataset), ("Unbiased_PQA", unbiased_dataset)):
+            ratio = frame["label"].value_counts(normalize=True).to_dict()
+            if min(ratio.values()) < 0.45:
+                raise ValueError(f"{name} is not close to balanced after cleaning: {ratio}")
+            print(f" Loaded {name}: {len(frame)} samples")
 
         return {
             "Biased_PQA": biased_dataset,
@@ -154,30 +158,20 @@ class ModelFactory:
     def __init__(self, config: ExperimentConfig):
         self.config = config
 
-    def build_incongruity_extractor(self):
-        embedding = Embedding(self.config.max_vocab_size, self.config.embedding_dim)
-        lstm_branch = LSTM(64)
-        q_in = Input(shape=(self.config.max_seq_length,), name="inc_q_in")
-        t_in = Input(shape=(self.config.max_seq_length,), name="inc_t_in")
+    def _optimizer(self):
+        # Section 3.1: vanilla Adam or SGD, static learning rate, no weight decay.
+        name = self.config.optimizer_name.lower()
+        lr = self.config.learning_rate
+        if name == "adam":
+            return tf.keras.optimizers.Adam(learning_rate=lr)
+        if name == "sgd":
+            return tf.keras.optimizers.SGD(learning_rate=lr)
+        raise ValueError(f"Section 3.1 allows only adam or sgd, got {self.config.optimizer_name!r}")
 
-        q_vec = lstm_branch(embedding(q_in))
-        t_vec = lstm_branch(embedding(t_in))
-
-        dist = Lambda(
-            lambda x: tf.exp(-tf.reduce_sum(tf.abs(x[0] - x[1]), axis=1, keepdims=True)),
-            name="manhattan_similarity"
-        )([q_vec, t_vec])
-
-        return Model(inputs=[q_in, t_in], outputs=dist, name="Incongruity_Extractor")
-
-    def build_subjectivity_extractor(self):
-        embedding = Embedding(self.config.max_vocab_size, self.config.embedding_dim)
-        q_in = Input(shape=(self.config.max_seq_length,), name="subj_q_in")
-        rep = LSTM(64)(embedding(q_in))
-        return Model(inputs=q_in, outputs=rep, name="Subjectivity_Extractor")
 
     def build_classifier(self, encoder_type: str, variant: str):
-        safe_name = f"Humor_{encoder_type}_{variant.replace('+', '_')}"
+        suffix = variant.replace("+", "_") if variant else "plain"
+        safe_name = f"Humor_{encoder_type}_{suffix}"
         embedding = Embedding(self.config.max_vocab_size, self.config.embedding_dim)
 
         def encode(x_input, prefix):
@@ -186,7 +180,8 @@ class ModelFactory:
                 conv = Conv1D(128, kernel_size=5, activation='relu', name=f"{prefix}_conv1d")(emb)
                 return GlobalMaxPooling1D(name=f"{prefix}_gpool")(conv)
             else:
-                return LSTM(64, name=f"{prefix}_lstm")(emb)
+                # Summary table: Bi-LSTM. 64 units per direction.
+                return Bidirectional(LSTM(64), name=f"{prefix}_bilstm")(emb)
 
         inputs = []
         features = []
@@ -210,7 +205,7 @@ class ModelFactory:
 
         # Subjectivity input
         if "SUB" in variant:
-            sub_in = Input(shape=(64,), name="input_subjectivity_vector")
+            sub_in = Input(shape=(1,), name="input_subjectivity_score")
             inputs.append(sub_in)
             features.append(sub_in)
 
@@ -221,7 +216,7 @@ class ModelFactory:
 
         model = Model(inputs=inputs, outputs=output, name=safe_name)
         model.compile(
-            optimizer='adam',
+            optimizer=self._optimizer(),
             loss='binary_crossentropy',
             metrics=[
                 'accuracy',
@@ -240,17 +235,23 @@ class ModelTrainer:
         self.config = config
 
     def train_and_eval(self, model: Model, train_inputs, y_train, val_inputs, y_val, test_inputs, y_test, model_display_name):
-        callbacks = [
-            ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=2, verbose=0)
-        ]
-        
-        if self.config.epochs >= 10:
+        # Section 3.1 studies the full static-LR schedule (100 or 1000 epochs).
+        # The learning rate is never decayed. Early stopping is off by default so
+        # the reported schedule stays faithful, but --val_early_stopping can be
+        # enabled to make the classical baselines use the validation split the
+        # same way the Transformer runs do (they restore the best val checkpoint).
+        callbacks = []
+        if self.config.use_val_early_stopping:
             callbacks.append(
-                EarlyStopping(monitor='val_loss', patience=self.config.patience, restore_best_weights=True, verbose=0)
+                tf.keras.callbacks.EarlyStopping(
+                    monitor="val_loss",
+                    patience=self.config.patience,
+                    restore_best_weights=True,
+                    verbose=1,
+                )
             )
-
         print(f"  --> [1/2 Training] {model_display_name} for {self.config.epochs} epochs...")
-        model.fit(
+        history = model.fit(
             train_inputs, y_train,
             validation_data=(val_inputs, y_val),
             epochs=self.config.epochs,
@@ -258,6 +259,13 @@ class ModelTrainer:
             callbacks=callbacks,
             verbose=0
         )
+
+        # Validation macro-F1 of the final epoch, reported alongside the test
+        # score so the two model families can be compared on the same footing.
+        val_precision = float(history.history["val_precision"][-1])
+        val_recall = float(history.history["val_recall"][-1])
+        val_f1 = (2 * val_precision * val_recall) / (val_precision + val_recall + 1e-8)
+        val_acc = float(history.history["val_accuracy"][-1])
 
         print(f"  --> [2/2 Evaluating] Evaluating {model_display_name} immediately on Test Set...")
         eval_results = model.evaluate(test_inputs, y_test, verbose=0)
@@ -282,8 +290,12 @@ class ModelTrainer:
             "F1-Score": round(float(f1), 4),
             "Precision": round(float(precision), 4),
             "Recall": round(float(recall), 4),
-            "Test Loss": round(float(loss), 4)
+            "Test Loss": round(float(loss), 4),
+            "Val Accuracy (%)": round(val_acc * 100, 2),
+            "Val F1-Score": round(val_f1, 4),
+            "Epochs Trained": len(history.epoch),
         }
+
 
 # ==============================================================================
 # 7. ABLATION STUDY PIPELINE (WITH LIVE INCREMENTAL EXCEL SAVE)
@@ -297,6 +309,7 @@ class AblationStudyPipeline:
         self.factory = ModelFactory(config)
         self.trainer = ModelTrainer(config)
         self.all_results = []
+        self.completed = set(getattr(config, "completed", set()))
 
     def _prepare_inputs(self, variant, q, t, inc, sub):
         if variant == "Q":
@@ -342,9 +355,17 @@ class AblationStudyPipeline:
 
             # 3. Metadata sheet
             metadata_df = pd.DataFrame({
-                "Parameter": ["Epochs", "Batch Size", "Max Vocab Size", "Seq Length", "Embedding Dim", "Last Update"],
-                "Value": [self.config.epochs, self.config.batch_size, self.config.max_vocab_size, 
-                          self.config.max_seq_length, self.config.embedding_dim, datetime.now().strftime("%Y-%m-%d %H:%M:%S")]
+                "Parameter": [
+                    "Epochs", "Batch Size", "Optimizer", "Learning Rate",
+                    "Weight Decay", "Schedule", "Loss", "Max Vocab Size",
+                    "Seq Length", "Embedding Dim", "Last Update",
+                ],
+                "Value": [
+                    self.config.epochs, self.config.batch_size, self.config.optimizer_name,
+                    self.config.learning_rate, 0.0, "static", "binary_crossentropy",
+                    self.config.max_vocab_size, self.config.max_seq_length,
+                    self.config.embedding_dim, datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                ]
             })
             metadata_df.to_excel(writer, sheet_name="Metadata", index=False)
 
@@ -364,25 +385,30 @@ class AblationStudyPipeline:
                 self.preprocessor.fit_and_transform(train_df, val_df, test_df)
 
             print(" Generating linguistic signals (Incongruity & Subjectivity)...")
-            incong_extractor = self.factory.build_incongruity_extractor()
-            inc_tr = incong_extractor.predict([X_q_tr, X_t_tr], verbose=0)
-            inc_val = incong_extractor.predict([X_q_val, X_t_val], verbose=0)
-            inc_te = incong_extractor.predict([X_q_te, X_t_te], verbose=0)
-            del incong_extractor
-            tf.keras.backend.clear_session()
-            gc.collect()
+            # These are real, trained, frozen encoders (see aux_features.py). The
+            # previous code predicted from freshly-initialised random networks,
+            # so every INC/SUB feature and reported gain was noise.
+            builder = AuxFeatureBuilder(
+                self.config,
+                self.preprocessor.tokenizer.word_index,
+                seed=self.config.random_state,
+            )
+            builder.train_inc(train_df["question"].tolist(), train_df["title"].tolist())
+            inc_tr = builder.incongruity_scores(train_df["question"], train_df["title"])
+            inc_val = builder.incongruity_scores(val_df["question"], val_df["title"])
+            inc_te = builder.incongruity_scores(test_df["question"], test_df["title"])
 
-            subj_extractor = self.factory.build_subjectivity_extractor()
-            sub_tr = subj_extractor.predict(X_q_tr, verbose=0)
-            sub_val = subj_extractor.predict(X_q_val, verbose=0)
-            sub_te = subj_extractor.predict(X_q_te, verbose=0)
-            del subj_extractor
-            tf.keras.backend.clear_session()
-            gc.collect()
+            builder.train_sub()
+            sub_tr = builder.subjectivity_scores(train_df["question"])
+            sub_val = builder.subjectivity_scores(val_df["question"])
+            sub_te = builder.subjectivity_scores(test_df["question"])
 
             for encoder in self.config.encoders:
                 for variant in self.config.feature_variants:
                     model_display_name = f"{encoder}_{variant}"
+                    if (dataset_name, model_display_name) in self.completed:
+                        print(f"  [RESUME] Skipping completed {dataset_name} | {model_display_name}")
+                        continue
                     
                     tr_in = self._prepare_inputs(variant, X_q_tr, X_t_tr, inc_tr, sub_tr)
                     val_in = self._prepare_inputs(variant, X_q_val, X_t_val, inc_val, sub_val)
@@ -398,6 +424,7 @@ class AblationStudyPipeline:
                     # 2. Append metrics
                     record = {
                         "Dataset": dataset_name,
+                        "Epochs": self.config.epochs,
                         "Model Architecture": model_display_name,
                         "Encoder": encoder,
                         "Feature Config": variant,
@@ -410,18 +437,88 @@ class AblationStudyPipeline:
                     print(f"  [SAVED TO EXCEL] {dataset_name} | {model_display_name}: "
                           f"Acc={metrics['Test Accuracy (%)']}%, F1={metrics['F1-Score']}")
 
-        print(f"\nAll experiments complete! Live file fully updated at:\n  --> {self.config.excel_path}\n")
+        from report_tables import write_baseline_tables
+
+        table_dir = write_baseline_tables(self.all_results, self.config.results_dir)
+        print(f"\nAll experiments complete! Live file fully updated at:\n  --> {self.config.excel_path}")
+        print(f"Report tables written under:\n  --> {table_dir}\n")
 
 # ==============================================================================
 # 8. ENTRYPOINT
 # ==============================================================================
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run Humor Detection Ablation Study")
-    parser.add_argument("--epochs", type=int, default=3, help="Training epochs (e.g. 3, 10, 50, 100)")
-    parser.add_argument("--batch_size", type=int, default=32, help="Batch size")
+    parser.add_argument(
+        "--epochs", type=int, default=100, choices=(100, 1000),
+        help="Section 3.1 schedules: 100 (standard) or 1000 (asymptotic capacity).",
+    )
+    parser.add_argument("--batch_size", type=int, default=32, help="Batch size (methodology: 32)")
+    parser.add_argument(
+        "--optimizer", type=str, default="adam", choices=("adam", "sgd"),
+        help="Vanilla optimizer with a static learning rate and no weight decay.",
+    )
+    parser.add_argument("--lr", type=float, default=1e-3, help="Static learning rate")
+    parser.add_argument(
+        "--val_early_stopping", action="store_true",
+        help="Restore the best validation-loss checkpoint (matches the Transformer protocol).",
+    )
+    parser.add_argument("--patience", type=int, default=3, help="Early-stopping patience")
+    parser.add_argument(
+        "--seed", type=int, default=42,
+        help="Seed for Python, NumPy, TensorFlow, and the train/val/test split.",
+    )
+    parser.add_argument("--resume", action="store_true",
+                        help="Skip dataset/model pairs already saved in the live Excel.")
+    parser.add_argument("--data_dir", type=str, default=None, help="Directory holding the PQA CSVs")
+    parser.add_argument("--output_dir", type=str, default=None, help="Directory for saved .keras models")
+    parser.add_argument("--results_dir", type=str, default=None, help="Directory for the live Excel/tables")
+    parser.add_argument(
+        "--allow_cpu", action="store_true",
+        help="Permit CPU execution. Off by default so an H800 run cannot silently become a CPU run.",
+    )
+    parser.add_argument(
+        "--mixed_precision", choices=("float32", "mixed_float16"), default="float32",
+        help="Section 3.1 baselines are float32. mixed_float16 is optional and not the reported protocol.",
+    )
     args = parser.parse_args()
+    if args.batch_size != 32:
+        parser.error("Section 3.1 baselines use batch size 32")
+    if args.lr <= 0:
+        parser.error("learning rate must be positive")
 
-    print(f"Starting pipeline with {args.epochs} epochs...")
-    config = ExperimentConfig(epochs=args.epochs, batch_size=args.batch_size)
+    # Reproducibility: the earlier script never seeded Python/NumPy/TF, so no
+    # baseline run could be reproduced. Seed before any model or split is made.
+    import random
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    tf.keras.utils.set_random_seed(args.seed)
+
+    try:
+        configure_tensorflow(
+            allow_cpu=args.allow_cpu, mixed_precision=args.mixed_precision
+        )
+    except GPUUnavailableError as error:
+        parser.exit(1, f"[gpu] {error}\n")
+
+    print(
+        f"Starting pipeline with {args.epochs} epochs, "
+        f"{args.optimizer} lr={args.lr}, batch={args.batch_size}, seed={args.seed}, static schedule..."
+    )
+    config = ExperimentConfig(
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        optimizer=args.optimizer,
+        learning_rate=args.lr,
+        use_val_early_stopping=args.val_early_stopping,
+        patience=args.patience,
+        data_dir=args.data_dir,
+        saved_models_dir=args.output_dir,
+        results_dir=args.results_dir,
+    )
+    config.random_state = args.seed
+    if not args.resume:
+        config.completed = set()
+    else:
+        print(f"[RESUME] {len(config.completed)} completed runs loaded from {config.excel_path}")
     pipeline = AblationStudyPipeline(config)
     pipeline.run()

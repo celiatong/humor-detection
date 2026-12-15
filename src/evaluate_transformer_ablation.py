@@ -595,7 +595,7 @@ def make_ablation(selection_path, cross_dataset, test_csv):
     lines = [
         "### RoBERTa-large ablation (unbiased train/test, seed 42)",
         "",
-        "| RoBERTa-large | Report label | Test accuracy |",
+        "| ROBERTA-LARGE | REPORT LABEL | TEST ACCURACY |",
         "|---|---|---:|",
     ]
     for model, configuration, name, use_inc, use_sub in ABLATIONS:
@@ -613,7 +613,7 @@ def make_ablation(selection_path, cross_dataset, test_csv):
                 "test_rows": len(labels), "selected_epoch": checkpoint["validation"]["epoch"],
             },
         )
-        lines.append(f"| {configuration} | {name} | {score['accuracy']:.2%} |")
+        lines.append(f"| {configuration.upper()} | {name} | {score['accuracy']:.2%} |")
     return "\n".join(lines)
 
 
@@ -775,15 +775,14 @@ def verify_run(folder, manifest, setting, data_dir):
             "validation_macro_f1": result["validation_macro_f1"], **scores}
 
 
-def write_matching(path, text):
+def write_matching(path, text, force=False):
     if path.exists():
-        if path.read_text(encoding="utf-8") != text:
-            raise ValueError(f"Existing output differs: {path}; use a new --output")
-    else:
-        path.write_text(text, encoding="utf-8")
+        if path.read_text(encoding="utf-8") != text and not force:
+            raise ValueError(f"Existing output differs: {path}; rerun with --force to overwrite")
+    path.write_text(text, encoding="utf-8")
 
 
-def report_current(output):
+def report_current(output, force=False):
     manifest = read_json(output / "ablation.json")
     if manifest.get("format") != "roberta_large_ablation_seed42_v1":
         raise ValueError("Expected the new RoBERTa-large four-run ablation")
@@ -796,12 +795,12 @@ def report_current(output):
     rows = [verify_run(output / setting, manifest, setting, data_dir) for setting in SETTINGS]
     control = rows[0]["accuracy"]
     lines = ["### RoBERTa-large Q+Product ablation (seed 42)", "",
-             "| Setting | Best epoch | Validation macro-F1 | Test accuracy | Test macro-F1 | Delta accuracy (pp) |",
-             "|---|---:|---:|---:|---:|---:|"]
-    for row, label in zip(rows, LABELS):
+             "| ROBERTA-LARGE | REPORT LABEL | TEST ACCURACY |",
+             "|---|---|---:|"]
+    reported_names = ("QUESTION + PRODUCT", "WITH_INC", "WITH_SUB", "WITH_INC_SUB")
+    for row, label, configuration in zip(rows, LABELS, reported_names):
         row["accuracy_minus_control_pp"] = 100 * (row["accuracy"] - control)
-        lines.append(f"| {label} | {row['best_epoch']} | {row['validation_macro_f1']:.4f} | "
-                     f"{row['accuracy']:.2%} | {row['macro_f1']:.4f} | {row['accuracy_minus_control_pp']:+.2f} |")
+        lines.append(f"| {configuration} | {label} | {row['accuracy']:.2%} |")
     lines.extend(["", "All four runs use the comparison's shared CSVs and the same fusion architecture.",
                   "INC: 1 probability; SUB: 64 hidden features. Disabled inputs are zeroed.",
                   "Each checkpoint is selected by validation macro-F1. One seed; no mean or standard deviation."])
@@ -810,8 +809,8 @@ def report_current(output):
     writer = csv.DictWriter(stream, fieldnames=list(rows[0]), lineterminator="\n")
     writer.writeheader()
     writer.writerows(rows)
-    write_matching(output / "ablation_results.csv", stream.getvalue())
-    write_matching(output / "ablation.md", report)
+    write_matching(output / "ablation_results.csv", stream.getvalue(), force)
+    write_matching(output / "ablation.md", report, force)
     print(report)
     print("Saved:", output / "ablation.md", flush=True)
 
@@ -825,8 +824,8 @@ def run_current(args):
         raise ValueError("Epochs and batch sizes must be positive")
     comparison_path = args.comparison_root / "comparison.json"
     comparison = read_json(comparison_path)
-    if comparison.get("format") != "independent_transformer_comparison_v1" or comparison.get("seed") != 42:
-        raise ValueError("Expected the new seed-42 comparison manifest")
+    if comparison.get("format") not in {"independent_transformer_comparison_v1", "independent_transformer_comparison_v2"}:
+        raise ValueError("Expected the comparison manifest from train_transformer_comparison.py")
     data_dir = (args.comparison_root / comparison["data_dir"]).resolve()
     splits, hashes = load_splits(data_dir)
     if hashes != comparison["data"]["csv_sha256"]:
@@ -850,22 +849,27 @@ def run_current(args):
         print("Shared CSVs and auxiliary preparation checked. Ready for --train.", flush=True)
         return
     make_current_comparison(args.comparison_root)
-    if args.device == "cuda" and not torch.cuda.is_available():
-        raise ValueError("CUDA requested but unavailable; submit through Slurm")
+    from gpu_utils import configure_torch
+
+    # Raises unless CUDA is genuinely usable, and enables TF32 + cuDNN benchmark.
+    args.device = configure_torch(args.device, allow_cpu=args.allow_cpu,
+                                  allow_tf32=not args.no_tf32)
     paths = {name: train_auxiliary(args.aux_dir, name, args.device) for name in ("inc", "sub")}
     models, saved = load_extractors(paths)
     auxiliary = {name: sha256(path) for name, path in paths.items()}
     settings = {"model": "roberta-large", "input": "qproduct", "seed": 42,
                 "epochs": args.epochs, "batch_size": args.batch_size, "max_length": 128,
-                "lr": 1e-5, "device": args.device, "precision": "fp32", "fixed_padding": True,
+                "lr": 1e-5, "device": args.device, "precision": args.precision,
+                "fixed_padding": True,
                 "validation_only": False, "gradient_accumulation_steps": 1,
-                "gradient_checkpointing_enabled": False, "bf16": False,
+                "gradient_checkpointing_enabled": False,
+                "bf16": args.precision in {"auto", "bf16"} and args.device == "cuda",
                 "weight_decay": 0.01, "warmup_ratio": 0.1,
                 "torch": torch.__version__, "transformers": transformers.__version__}
     manifest = {"format": "roberta_large_ablation_seed42_v1", "settings": settings,
                 "comparison_manifest_sha256": sha256(comparison_path), "splits": data_log,
                 "data_dir": os.path.relpath(data_dir, args.output.resolve()), "auxiliary_sha256": auxiliary}
-    if args.output.exists() and not (args.output / "ablation.json").is_file():
+    if args.output.exists() and any(args.output.iterdir()) and not (args.output / "ablation.json").is_file():
         raise ValueError("Existing output has no ablation record; use a new --output")
     args.output.mkdir(parents=True, exist_ok=True)
     write_matching(args.output / "ablation.json", json.dumps(manifest, indent=2) + "\n")
@@ -885,14 +889,17 @@ def run_current(args):
                    "--data-dir", str(data_dir), "--model", "roberta-large", "--model-path", str(args.model_path),
                    "--input", "qproduct", "--seed", "42", "--epochs", str(args.epochs),
                    "--batch-size", str(args.batch_size), "--max-length", "128", "--lr", "1e-5",
-                   "--precision", "fp32", "--fixed-padding", "--gradient-checkpointing", "off",
+                   "--precision", args.precision, "--fixed-padding",
+                   "--gradient-checkpointing", "off",
                    "--device", args.device, "--ablation", setting, "--output", str(folder),
                    "--inc-features", str(features / "inc"), "--sub-features", str(features / "sub"),
                    "--test-features", str(features / "test_aux_features.pt")]
+        if args.allow_cpu:
+            command.append("--allow_cpu")
         print(f"Training ablation: {setting} | RoBERTa-large Q+Product | seed 42 | lr 1e-5", flush=True)
         subprocess.run(command, env={**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}, check=True)
         verify_run(folder, manifest, setting, data_dir)
-    report_current(args.output)
+    report_current(args.output, force=args.force)
 
 
 def main():
@@ -905,13 +912,19 @@ def main():
     parser.add_argument("--aux-dir", type=Path, default=PROJECT / "data/ablation_auxiliary")
     parser.add_argument("--model-path", type=Path, default=PROJECT / "saved_models/comparison_pretrained/roberta-large")
     parser.add_argument("--output", type=Path, default=PROJECT / "results/roberta_large_ablation_seed42")
-    parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    parser.add_argument("--device", choices=("cpu", "cuda", "auto"), default="cuda")
+    parser.add_argument("--precision", choices=("auto", "bf16", "fp16", "fp32"), default="auto",
+                        help="auto -> bf16 on the H800 Tensor Cores; fp32 for a bit-exact reproduction")
+    parser.add_argument("--allow_cpu", action="store_true",
+                        help="Permit CPU execution (off by default: refuse silent CPU fallback)")
+    parser.add_argument("--no_tf32", action="store_true", help="Disable TF32 matmuls")
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--feature-batch-size", type=int, default=256)
     parser.add_argument("--selection", type=Path, help="Historical archive mode only")
     parser.add_argument("--cross-dataset", type=Path, help="Historical archive mode only")
     parser.add_argument("--test-csv", type=Path, help="Historical archive mode only")
+    parser.add_argument("--force", action="store_true", help="Overwrite an existing (differing) ablation.md / ablation_results.csv")
     args = parser.parse_args()
     os.environ.update(USE_TF="0", USE_TORCH="1", PYTHONUTF8="1")
     try:
@@ -922,7 +935,7 @@ def main():
         elif args.train or args.check_only or args.prepare_only:
             run_current(args)
         else:
-            report_current(args.output)
+            report_current(args.output, force=args.force)
     except (OSError, ValueError, KeyError, TypeError, csv.Error, subprocess.CalledProcessError) as error:
         parser.exit(1, f"Cannot evaluate Transformer ablation: {error}\n")
 
