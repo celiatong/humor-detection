@@ -189,16 +189,28 @@ class AuxFeatureBuilder:
 
     # ---------------------------------------------------------- SUB extractor
     def _sub_dataset(self):
-        root = os.path.join(self.config.data_dir, "ablation_auxiliary", "sub_data")
-        frames = {}
-        for split in ("train", "validation"):
-            path = os.path.join(root, f"{split}.csv")
-            if not os.path.exists(path):
-                return None
-            import pandas as pd
+        """Find SUB CSVs from either a first run or a rerun.
 
-            frames[split] = pd.read_csv(path, dtype=str, keep_default_na=False)
-        return frames
+        First run:  data/ablation_auxiliary/sub_data/{train,validation}.csv
+        Rerun:      data/ablation_auxiliary_rerun/sub_data/{train,validation}.csv
+        """
+        roots = [
+            os.path.join(self.config.data_dir, "ablation_auxiliary", "sub_data"),
+            os.path.join(self.config.data_dir, "ablation_auxiliary_rerun", "sub_data"),
+            os.path.join(os.path.dirname(self.config.data_dir), "ablation_auxiliary", "sub_data"),
+            os.path.join(os.path.dirname(self.config.data_dir), "ablation_auxiliary_rerun", "sub_data"),
+        ]
+        import pandas as pd
+
+        for root in roots:
+            paths = [os.path.join(root, f"{split}.csv") for split in ("train", "validation")]
+            if all(os.path.exists(path) for path in paths):
+                print(f"  [aux] Using SUB data: {root}")
+                return {
+                    split: pd.read_csv(path, dtype=str, keep_default_na=False)
+                    for split, path in zip(("train", "validation"), paths)
+                }
+        return None
 
     def _build_sub(self):
         embedding = Embedding(self.vocab, self.embedding_dim, name="sub_embedding")
