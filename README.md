@@ -13,7 +13,7 @@ python -m pip install -r requirements.txt
 mkdir -p logs results
 ```
 
-## 2. Download data (login node, needs network)
+## 2. Download data (login node, needs network to download)
 
 ```bash
 python src/download_data.py
@@ -23,6 +23,7 @@ python src/download_data.py
 
 Login node, needs network for the comparison checkpoints and the ablation data:
 
+###  Rerun all experiments
 ```bash
 NEEDS_NETWORK=1 ./rerun_all.sh
 ```
