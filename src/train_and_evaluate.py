@@ -73,9 +73,19 @@ class ExperimentConfig:
 
         # Permanent live checkpoint path
         self.excel_path = os.path.join(
-            self.results_dir, 
-            f"humor_ablation_results_{self.epochs}epochs_live.xlsx"
+            self.results_dir,
+            f"humor_ablation_results_{self.epochs}epochs_live.xlsx",
         )
+        self.completed = self._load_completed()
+
+    def _load_completed(self):
+        if not os.path.exists(self.excel_path):
+            return set()
+        try:
+            done = pd.read_excel(self.excel_path, sheet_name="All_Completed_Runs")
+        except Exception:
+            return set()
+        return set(zip(done["Dataset"], done["Model Architecture"]))
 
 # ==============================================================================
 # 3. DATASET MANAGER CLASS
@@ -299,6 +309,7 @@ class AblationStudyPipeline:
         self.factory = ModelFactory(config)
         self.trainer = ModelTrainer(config)
         self.all_results = []
+        self.completed = set(getattr(config, "completed", set()))
 
     def _prepare_inputs(self, variant, q, t, inc, sub):
         if variant == "Q":
@@ -395,6 +406,9 @@ class AblationStudyPipeline:
             for encoder in self.config.encoders:
                 for variant in self.config.feature_variants:
                     model_display_name = f"{encoder}_{variant}"
+                    if (dataset_name, model_display_name) in self.completed:
+                        print(f"  [RESUME] Skipping completed {dataset_name} | {model_display_name}")
+                        continue
                     
                     tr_in = self._prepare_inputs(variant, X_q_tr, X_t_tr, inc_tr, sub_tr)
                     val_in = self._prepare_inputs(variant, X_q_val, X_t_val, inc_val, sub_val)
@@ -449,7 +463,8 @@ if __name__ == "__main__":
         help="Restore the best validation-loss checkpoint (matches the Transformer protocol).",
     )
     parser.add_argument("--patience", type=int, default=3, help="Early-stopping patience")
-    parser.add_argument("--seed", type=int, default=42, help="Random seed for reproducibility")
+    parser.add_argument("--resume", action="store_true",
+                        help="Skip dataset/model pairs already saved in the live Excel.")
     parser.add_argument("--data_dir", type=str, default=None, help="Directory holding the PQA CSVs")
     parser.add_argument("--output_dir", type=str, default=None, help="Directory for saved .keras models")
     parser.add_argument("--results_dir", type=str, default=None, help="Directory for the live Excel/tables")
@@ -497,5 +512,9 @@ if __name__ == "__main__":
         results_dir=args.results_dir,
     )
     config.random_state = args.seed
+    if not args.resume:
+        config.completed = set()
+    else:
+        print(f"[RESUME] {len(config.completed)} completed runs loaded from {config.excel_path}")
     pipeline = AblationStudyPipeline(config)
     pipeline.run()
